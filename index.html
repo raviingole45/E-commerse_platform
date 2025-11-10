@@ -1,0 +1,421 @@
+// app.js  — Single-file MERN demo (DEV use only)
+
+const express = require('express');
+const mongoose = require('mongoose');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const cors = require('cors');
+const dotenv = require('dotenv');
+const Stripe = require('stripe');
+const cookieParser = require('cookie-parser');
+
+dotenv.config();
+const app = express();
+app.use(cors());
+app.use(express.json());
+app.use(cookieParser());
+
+const PORT = process.env.PORT || 5000;
+const MONGO = process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/ecomdemo';
+const JWT_SECRET = process.env.JWT_SECRET || 'changeme';
+const stripe = Stripe(process.env.STRIPE_SECRET || ''); // put your stripe secret in .env
+
+// ---------- Mongoose Models ----------
+mongoose.connect(MONGO, { useNewUrlParser: true, useUnifiedTopology: true })
+  .then(() => console.log('Mongo connected'))
+  .catch(e => console.error('Mongo connect error', e.message));
+
+const userSchema = new mongoose.Schema({
+  name: String, email: { type: String, unique: true }, password: String, role: { type: String, default: 'user' }
+}, { timestamps: true });
+const User = mongoose.model('User', userSchema);
+
+const productSchema = new mongoose.Schema({
+  name: String, description: String, price: Number, category: String, stock: Number, images: [String]
+}, { timestamps: true });
+const Product = mongoose.model('Product', productSchema);
+
+const orderSchema = new mongoose.Schema({
+  user: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  items: [{ product: { type: mongoose.Schema.Types.ObjectId, ref: 'Product' }, qty: Number, price: Number }],
+  total: Number, paymentIntentId: String, status: String
+}, { timestamps: true });
+const Order = mongoose.model('Order', orderSchema);
+
+// ---------- Helpers ----------
+function signToken(user) {
+  return jwt.sign({ id: user._id }, JWT_SECRET, { expiresIn: '7d' });
+}
+
+async function authMiddleware(req, res, next) {
+  const header = req.headers.authorization || req.cookies.token;
+  const token = header && header.startsWith('Bearer ') ? header.split(' ')[1] : header;
+  if (!token) return res.status(401).json({ message: 'No token' });
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET);
+    req.user = await User.findById(decoded.id).select('-password');
+    next();
+  } catch (e) {
+    res.status(401).json({ message: 'Token invalid' });
+  }
+}
+
+function adminOnly(req, res, next) {
+  if (req.user && req.user.role === 'admin') return next();
+  return res.status(403).json({ message: 'Admin only' });
+}
+
+// ---------- Auth routes ----------
+app.post('/api/auth/signup', async (req, res) => {
+  try {
+    const { name, email, password, role } = req.body;
+    if (!email || !password) return res.status(400).json({ message: 'email & password required' });
+    const exists = await User.findOne({ email });
+    if (exists) return res.status(400).json({ message: 'Email exists' });
+    const hash = await bcrypt.hash(password, 10);
+    const user = await User.create({ name, email, password: hash, role: role || 'user' });
+    const token = signToken(user);
+    res.json({ token, user: { id: user._id, name: user.name, email: user.email, role: user.role } });
+  } catch (e) {
+    res.status(500).json({ message: 'Signup failed', error: e.message });
+  }
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const { email, password } = req.body;
+    const u = await User.findOne({ email });
+    if (!u) return res.status(400).json({ message: 'Invalid credentials' });
+    const ok = await bcrypt.compare(password, u.password);
+    if (!ok) return res.status(400).json({ message: 'Invalid credentials' });
+    const token = signToken(u);
+    // set cookie for browser convenience (optional)
+    res.cookie('token', token, { httpOnly: true, maxAge: 7*24*3600*1000 });
+    res.json({ token, user: { id: u._id, name: u.name, email: u.email, role: u.role } });
+  } catch (e) {
+    res.status(500).json({ message: 'Login failed' });
+  }
+});
+
+// ---------- Product routes ----------
+app.get('/api/products', async (req, res) => {
+  try {
+    const { search, category, min, max, page = 1, limit = 20 } = req.query;
+    const q = {};
+    if (search) q.name = { $regex: search, $options: 'i' };
+    if (category) q.category = category;
+    if (min || max) q.price = {};
+    if (min) q.price.$gte = Number(min);
+    if (max) q.price.$lte = Number(max);
+    const skip = (page - 1) * limit;
+    const products = await Product.find(q).skip(skip).limit(Number(limit));
+    res.json(products);
+  } catch (e) {
+    res.status(500).json({ message: e.message });
+  }
+});
+
+app.get('/api/products/:id', async (req, res) => {
+  try {
+    const p = await Product.findById(req.params.id);
+    if (!p) return res.status(404).json({ message: 'Not found' });
+    res.json(p);
+  } catch (e) {
+    res.status(500).json({ message: e.message });
+  }
+});
+
+app.post('/api/products', authMiddleware, adminOnly, async (req, res) => {
+  try {
+    const p = await Product.create(req.body);
+    res.json(p);
+  } catch (e) {
+    res.status(500).json({ message: e.message });
+  }
+});
+
+app.put('/api/products/:id', authMiddleware, adminOnly, async (req, res) => {
+  try {
+    const p = await Product.findByIdAndUpdate(req.params.id, req.body, { new: true });
+    res.json(p);
+  } catch (e) {
+    res.status(500).json({ message: e.message });
+  }
+});
+
+app.delete('/api/products/:id', authMiddleware, adminOnly, async (req, res) => {
+  try {
+    await Product.findByIdAndDelete(req.params.id);
+    res.json({ message: 'Deleted' });
+  } catch (e) {
+    res.status(500).json({ message: e.message });
+  }
+});
+
+// ---------- Orders and Stripe ----------
+app.post('/api/orders/create-payment-intent', authMiddleware, async (req, res) => {
+  try {
+    const { items } = req.body;
+    if (!Array.isArray(items)) return res.status(400).json({ message: 'items required' });
+    const amount = items.reduce((s, i) => s + (i.price || 0) * (i.qty || 1), 0);
+    if (!stripe) return res.status(500).json({ message: 'Stripe not configured' });
+    const intent = await stripe.paymentIntents.create({
+      amount: Math.round(amount * 100),
+      currency: 'inr'
+    });
+    res.json({ clientSecret: intent.client_secret });
+  } catch (e) {
+    res.status(500).json({ message: e.message });
+  }
+});
+
+app.post('/api/orders', authMiddleware, async (req, res) => {
+  try {
+    // items: [{ product, qty, price }] total, paymentIntentId
+    const { items, total, paymentIntentId } = req.body;
+    const order = await Order.create({ user: req.user._id, items, total, paymentIntentId, status: 'paid' });
+    res.json(order);
+  } catch (e) {
+    res.status(500).json({ message: e.message });
+  }
+});
+
+// ---------- Simple Recommendations endpoint ----------
+app.get('/api/recommendations/:id', async (req, res) => {
+  try {
+    const p = await Product.findById(req.params.id);
+    if (!p) return res.status(404).json({ message: 'Product not found' });
+    // simple: find products with same category (exclude itself)
+    const recs = await Product.find({ category: p.category, _id: { $ne: p._id } }).limit(6);
+    res.json(recs);
+  } catch (e) {
+    res.status(500).json({ message: e.message });
+  }
+});
+
+// ---------- Seed small data route (DEV only) ----------
+app.post('/api/seed', async (req, res) => {
+  try {
+    // create an admin user and some products if not exist
+    const adminEmail = 'admin@demo.com';
+    let admin = await User.findOne({ email: adminEmail });
+    if (!admin) {
+      const hash = await bcrypt.hash('admin123', 10);
+      admin = await User.create({ name: 'Admin', email: adminEmail, password: hash, role: 'admin' });
+    }
+    const pcount = await Product.countDocuments();
+    if (pcount === 0) {
+      const sample = [
+        { name: 'Blue T-Shirt', price: 399, category: 'Clothing', stock: 20, description: 'Comfort tee' },
+        { name: 'Running Shoes', price: 2499, category: 'Footwear', stock: 12, description: 'Lightweight shoes' },
+        { name: 'Wireless Mouse', price: 799, category: 'Electronics', stock: 15, description: 'Ergonomic mouse' },
+        { name: 'Noise-cancelling Headphones', price: 3499, category: 'Electronics', stock: 8, description: 'Great sound' },
+        { name: 'Coffee Mug', price: 199, category: 'Home', stock: 30, description: 'Ceramic mug' }
+      ];
+      await Product.insertMany(sample);
+    }
+    res.json({ message: 'Seeded' });
+  } catch (e) {
+    res.status(500).json({ message: e.message });
+  }
+});
+
+// ---------- Serve Single-File Frontend ----------
+const frontendHTML = `
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <title>MERN Single File E-Commerce Demo</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <style>
+    body{font-family: Arial, Helvetica, sans-serif; padding: 12px;}
+    header{display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;}
+    .product{border:1px solid #ddd; padding:10px; margin:8px; width:220px; display:inline-block; vertical-align:top;}
+    .grid{display:flex; flex-wrap:wrap;}
+    .card{border:1px solid #ddd; padding:8px; margin:8px;}
+    input,button,select{padding:6px; margin:4px;}
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <!-- React via CDN (DEV only) -->
+  <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+  <script src="https://unpkg.com/babel-standalone@6/babel.min.js"></script>
+
+  <script type="text/babel">
+    const { useState, useEffect } = React;
+    const API = '';
+
+    function App(){
+      const [user, setUser] = useState(null);
+      const [token, setToken] = useState(localStorage.getItem('token')||'');
+      const [products, setProducts] = useState([]);
+      const [q, setQ] = useState('');
+      const [cart, setCart] = useState(JSON.parse(localStorage.getItem('cart')||'[]'));
+      const [searching, setSearching] = useState(false);
+
+      useEffect(()=> { if(token) getProfile(); fetchProducts(); }, []);
+
+      function saveAuth(t,u){
+        setToken(t); setUser(u); localStorage.setItem('token', t);
+      }
+
+      async function getProfile(){
+        // token stored only, we don't have a profile endpoint here
+      }
+
+      async function fetchProducts(){
+        setSearching(true);
+        const url = '/api/products' + (q ? ('?search=' + encodeURIComponent(q)) : '');
+        const r = await fetch(url);
+        const data = await r.json();
+        setProducts(data);
+        setSearching(false);
+      }
+
+      async function seed(){
+        await fetch('/api/seed', { method: 'POST' });
+        fetchProducts();
+      }
+
+      async function signup(form){
+        const res = await fetch('/api/auth/signup', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(form)});
+        const j = await res.json();
+        if (res.ok){ saveAuth(j.token, j.user); alert('Signed up'); } else alert(j.message||'Signup error');
+      }
+      async function login(form){
+        const res = await fetch('/api/auth/login', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(form)});
+        const j = await res.json();
+        if (res.ok){ saveAuth(j.token, j.user); alert('Logged in'); } else alert(j.message||'Login error');
+      }
+
+      function addToCart(p){
+        const found = cart.find(i => i.product === p._id);
+        let c;
+        if(found) c = cart.map(i => i.product===p._id ? {...i, qty: i.qty+1} : i);
+        else c = [...cart, { product: p._id, name: p.name, price: p.price, qty: 1}];
+        setCart(c); localStorage.setItem('cart', JSON.stringify(c));
+      }
+
+      function removeFromCart(pid){
+        const c = cart.filter(i => i.product !== pid);
+        setCart(c); localStorage.setItem('cart', JSON.stringify(c));
+      }
+
+      async function checkout(){
+        if(!token){ alert('Login required'); return; }
+        const res = await fetch('/api/orders/create-payment-intent', {
+          method: 'POST', headers: {'Content-Type':'application/json','Authorization': 'Bearer ' + token},
+          body: JSON.stringify({ items: cart })
+        });
+        const j = await res.json();
+        if (!res.ok){ alert(j.message||'Payment init failed'); return; }
+        // In real app use Stripe.js to confirm card payment. Here we simulate success.
+        const clientSecret = j.clientSecret;
+        // simulate a payment and then create order
+        const orderRes = await fetch('/api/orders', {
+          method:'POST', headers:{'Content-Type':'application/json','Authorization': 'Bearer ' + token},
+          body: JSON.stringify({ items: cart, total: cart.reduce((s,i)=> s + i.price * i.qty,0), paymentIntentId: 'demo' })
+        });
+        const o = await orderRes.json();
+        if(orderRes.ok){ alert('Order created!'); setCart([]); localStorage.removeItem('cart'); }
+        else alert(o.message||'Order failed');
+      }
+
+      return (
+        <div>
+          <header>
+            <div>
+              <strong>MERN Single-File Shop (DEV)</strong>
+              <button onClick={seed} style={{marginLeft:8}}>Seed Data</button>
+            </div>
+            <div>
+              <input placeholder="search" value={q} onChange={e=>setQ(e.target.value)} />
+              <button onClick={fetchProducts}>Search</button>
+              <button onClick={()=>{ localStorage.removeItem('token'); setToken(''); setUser(null); }}>Logout</button>
+            </div>
+          </header>
+
+          <div style={{display:'flex',gap:20}}>
+            <div style={{flex:3}}>
+              <h3>Products {searching && ' (loading...)'}</h3>
+              <div className="grid">
+                {products.map(p =>
+                  <div className="product" key={p._id}>
+                    <h4>{p.name}</h4>
+                    <p>₹{p.price}</p>
+                    <p style={{fontSize:12}}>{p.description}</p>
+                    <button onClick={()=>addToCart(p)}>Add to cart</button>
+                    <a style={{marginLeft:8}} href={'/product.html?id='+p._id}>View</a>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div style={{flex:1}}>
+              <h4>Cart</h4>
+              {cart.length===0 && <div>No items</div>}
+              {cart.map(i=>(
+                <div key={i.product} style={{border:'1px solid #eee', padding:6, marginBottom:6}}>
+                  <div>{i.name}</div>
+                  <div>₹{i.price} x {i.qty}</div>
+                  <button onClick={()=>removeFromCart(i.product)}>Remove</button>
+                </div>
+              ))}
+              <div style={{marginTop:8}}>
+                <strong>Total: ₹{cart.reduce((s,i)=> s + i.price * i.qty,0)}</strong>
+                <div>
+                  <button onClick={checkout} style={{marginTop:6}}>Checkout (simulate)</button>
+                </div>
+              </div>
+
+              <AuthBox onLogin={login} onSignup={signup} token={token} />
+            </div>
+          </div>
+
+          <footer style={{marginTop:40, fontSize:12, color:'#666'}}>Demo app: JWT auth, products, cart, stripe-intent (simulate)</footer>
+        </div>
+      );
+    }
+
+    function AuthBox({ onLogin, onSignup, token }){
+      const [mode, setMode] = useState('login');
+      const [email, setEmail] = useState(''); const [password, setPassword] = useState(''); const [name, setName] = useState('');
+      if (token) return <div style={{marginTop:12}}>Logged in</div>;
+      return (
+        <div style={{marginTop:12}}>
+          <div>
+            <button onClick={()=>setMode('login')}>Login</button>
+            <button onClick={()=>setMode('signup')}>Signup</button>
+          </div>
+          {mode === 'signup' && <div><input placeholder="Name" value={name} onChange={e=>setName(e.target.value)} /></div>}
+          <div><input placeholder="Email" value={email} onChange={e=>setEmail(e.target.value)} /></div>
+          <div><input placeholder="Password" type="password" value={password} onChange={e=>setPassword(e.target.value)} /></div>
+          <div>
+            {mode === 'login' ? <button onClick={()=>onLogin({email,password})}>Login</button> : <button onClick={()=>onSignup({name,email,password})}>Signup</button>}
+          </div>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>
+`;
+
+// serve frontend
+app.get('/', (req, res) => {
+  res.send(frontendHTML);
+});
+
+// optional static route for prod assets (none here)
+app.get('/product.html', (req, res) => {
+  return res.send('<html><body><h3>Product page placeholder — use the main UI</h3><a href="/">Back</a></body></html>');
+});
+
+// ---------- Start server ----------
+app.listen(PORT, () => console.log('Server running on port', PORT));
